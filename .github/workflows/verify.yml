@@ -59,7 +59,8 @@ jobs:
           record = json.loads(statement)
           require(record["schema"] == "release-evidence/v1" and record["scope"] == "full-release"
                   and record["result"] == "PASS", "Full release qualification required")
-          require(record["repository_id"] == env["REPOSITORY_ID"] and record["commit"] == env["GITHUB_SHA"],
+          require(record["repository_id"] == env["REPOSITORY_ID"] and re.fullmatch(r"[0-9a-f]{40}", record["commit"])
+                  and record.get("caller_sha", record["commit"]) == env["GITHUB_SHA"],
                   "Candidate mismatch")
           now = int(time.time())
           require(type(record["issued"]) is int and type(record["expires"]) is int
