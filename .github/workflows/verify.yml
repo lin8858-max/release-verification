@@ -57,8 +57,18 @@ jobs:
                               "-inkey", "key", "-in", "statement", "-sigfile", "signature"],
                              cwd=tmp, check=True)
           record = json.loads(statement)
-          require(record["schema"] == "release-evidence/v1" and record["scope"] == "full-release"
-                  and record["result"] == "PASS", "Full release qualification required")
+          require(record["schema"] == "release-evidence/v1", "Invalid evidence schema")
+          if record["scope"] == "release-operations":
+              statuses = record["check_status"]
+              require(record["result"] == "RELEASE_CHECKS_PASS"
+                      and record["business_acceptance"] == "MANUAL_ACCEPTANCE_PENDING"
+                      and set(statuses) == set(record["checks"])
+                      and set(statuses.values()) == {"PASS", "OWNER_MANUAL_ACCEPTANCE_PENDING"}
+                      and all(re.fullmatch(r"[0-9a-f]{64}", record[k]) for k in ("pair_sha256", "artifact_sha256")),
+                      "Invalid release operations evidence")
+          else:
+              require(record["scope"] == "full-release" and record["result"] == "PASS",
+                      "Full release qualification required")
           require(record["repository_id"] == env["REPOSITORY_ID"] and re.fullmatch(r"[0-9a-f]{40}", record["commit"])
                   and record.get("caller_sha", record["commit"]) == env["GITHUB_SHA"],
                   "Candidate mismatch")
