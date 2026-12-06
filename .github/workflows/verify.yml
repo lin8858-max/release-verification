@@ -1,0 +1,113 @@
+name: Verify signed release evidence
+on:
+  workflow_call:
+    inputs:
+      envelope:
+        description: Signed release evidence encoded as a JSON envelope
+        type: string
+        required: true
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    steps:
+      - name: Validate evidence from the private caller
+        id: evidence
+        shell: python
+        env:
+          ENVELOPE: ${{ inputs.envelope }}
+          KEY_FINGERPRINT: ${{ vars.RELEASE_QA_SPKI_SHA256 }}
+          VISIBILITY: ${{ github.event.repository.private }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+        run: |
+          import base64
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import tempfile
+          import time
+          from pathlib import Path
+
+          def require(condition, reason):
+              if not condition:
+                  raise SystemExit(reason)
+
+          env = os.environ
+          require(env["VISIBILITY"] == "true" and env["GITHUB_EVENT_NAME"] == "workflow_dispatch",
+                  "Expected a private release dispatch")
+          require(env["GITHUB_REF"] == "refs/heads/main", "Expected main")
+          require(len(env["ENVELOPE"]) <= 32000, "Envelope too large")
+          envelope = json.loads(env["ENVELOPE"])
+          require(set(envelope) == {"statement", "signature", "spki"}, "Invalid envelope")
+          statement, signature, key = (base64.b64decode(envelope[k], validate=True)
+                                       for k in ("statement", "signature", "spki"))
+          require(len(signature) == 64 and len(key) == 44 and
+                  key.startswith(bytes.fromhex("302a300506032b6570032100")), "Expected Ed25519")
+          require(hashlib.sha256(key).hexdigest() == env["KEY_FINGERPRINT"], "Untrusted evidence key")
+          with tempfile.TemporaryDirectory() as tmp:
+              directory = Path(tmp)
+              for name, data in (("key", key), ("statement", statement), ("signature", signature)):
+                  (directory / name).write_bytes(data)
+              subprocess.run(["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER",
+                              "-inkey", "key", "-in", "statement", "-sigfile", "signature"],
+                             cwd=tmp, check=True)
+          record = json.loads(statement)
+          require(record["schema"] == "release-evidence/v1", "Invalid evidence schema")
+          if record["scope"] == "release-operations":
+              statuses = record["check_status"]
+              require(record["result"] == "RELEASE_CHECKS_PASS"
+                      and record["business_acceptance"] == "MANUAL_ACCEPTANCE_PENDING"
+                      and set(statuses) == set(record["checks"])
+                      and set(statuses.values()) == {"PASS", "OWNER_MANUAL_ACCEPTANCE_PENDING"}
+                      and all(re.fullmatch(r"[0-9a-f]{64}", record[k]) for k in ("pair_sha256", "artifact_sha256")),
+                      "Invalid release operations evidence")
+          else:
+              require(record["scope"] == "full-release" and record["result"] == "PASS",
+                      "Full release qualification required")
+          require(record["repository_id"] == env["REPOSITORY_ID"] and re.fullmatch(r"[0-9a-f]{40}", record["commit"])
+                  and record.get("caller_sha", record["commit"]) == env["GITHUB_SHA"],
+                  "Candidate mismatch")
+          now = int(time.time())
+          require(type(record["issued"]) is int and type(record["expires"]) is int
+                  and record["issued"] <= now < record["expires"] <= record["issued"] + 86400,
+                  "Invalid evidence lifetime")
+          for field in ("plan_sha256", "provenance_sha256", "qualification_sha256"):
+              require(re.fullmatch(r"[a-f0-9]{64}", record[field]), "Invalid evidence digest")
+          require(isinstance(record["checks"], dict) and record["checks"] and
+                  all(re.fullmatch(r"[a-f0-9]{64}", v) for v in record["checks"].values()),
+                  "Missing check evidence")
+          with open(env["GITHUB_OUTPUT"], "a") as out:
+              print("digest=" + hashlib.sha256(statement).hexdigest(), file=out)
+
+      - name: Bind the verified statement to this run
+        shell: python
+        env:
+          DIGEST: ${{ steps.evidence.outputs.digest }}
+        run: |
+          import json
+          import os
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+
+          audience = "urn:release-evidence:sha256:" + os.environ["DIGEST"]
+          url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+          url += ("&" if "?" in url else "?") + urllib.parse.urlencode({"audience": audience})
+          request = urllib.request.Request(url, headers={
+              "Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
+          with urllib.request.urlopen(request, timeout=10) as response:
+              token = json.load(response)["value"]
+          Path("workflow-identity.jwt").write_text(token, encoding="ascii")
+
+      - name: Deliver identity to the private caller
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-identity-${{ github.run_id }}-${{ github.run_attempt }}
+          path: workflow-identity.jwt
+          retention-days: 1
+          if-no-files-found: error
